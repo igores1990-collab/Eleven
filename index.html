@@ -39,11 +39,13 @@
     .sliders { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 12px; }
     @media (max-width: 600px) { .sliders { grid-template-columns: 1fr; } }
     input[type="range"] { width: 100%; accent-color: #1f6aa5; cursor: pointer; }
-    .text-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+    .text-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; gap: 10px; flex-wrap: wrap; }
+    .progress-wrap { width: 100%; height: 8px; background: #262626; border-radius: 99px; overflow: hidden; display: none; }
+    .progress-bar { height: 100%; width: 0%; background: #2b7de9; transition: width 0.25s ease; }
     .status { font-size: 13px; line-height: 1.45; min-height: 20px; color: #a0d2ff; }
     .status.ok { color: #8ce99a; }
     .status.err { color: #ff6b6b; }
-    audio { width: 100%; margin-top: 8px; display: none; }
+    audio { width: 100%; margin-top: 4px; display: none; }
   </style>
 </head>
 <body>
@@ -91,9 +93,9 @@
     <div>
       <div class="text-header">
         <strong style="font-size:14px;">Текст для озвучки:</strong>
-        <span id="charCount" style="font-size:13px;color:#8c8c8c;">0 / 10 000 символов</span>
+        <span id="charCount" style="font-size:13px;color:#8c8c8c;">0 символов</span>
       </div>
-      <textarea id="textInput" placeholder="Вставьте текст сюда..."></textarea>
+      <textarea id="textInput" placeholder="Вставьте текст любой длины — программа сама нарежет его на части и склеит в один MP3..."></textarea>
     </div>
 
     <div class="row">
@@ -101,12 +103,18 @@
       <button class="btn btn-secondary" id="downloadBtn" disabled>⬇ Скачать снова</button>
     </div>
 
+    <div class="progress-wrap" id="progressWrap">
+      <div class="progress-bar" id="progressBar"></div>
+    </div>
+
     <audio id="audioPlayer" controls></audio>
-    <div class="status" id="status">Готово к работе. Вставьте API Key, Voice ID и текст.</div>
+    <div class="status" id="status">Готово к работе. Длинные тексты автоматически делятся на части по ~2 500 символов.</div>
   </div>
 
   <script>
+    const CHUNK_LIMIT = 2500;
     const $ = id => document.getElementById(id);
+
     const apiKeyEl = $("apiKey");
     const voiceIdEl = $("voiceId");
     const balanceEl = $("balanceText");
@@ -119,6 +127,8 @@
     const genBtn = $("genBtn");
     const downloadBtn = $("downloadBtn");
     const refreshBtn = $("refreshBtn");
+    const progressWrap = $("progressWrap");
+    const progressBar = $("progressBar");
     const audioPlayer = $("audioPlayer");
     const statusEl = $("status");
 
@@ -126,7 +136,6 @@
     let lastBlobUrl = null;
     let lastFilename = "voice.mp3";
 
-    // Загрузка сохранённых настроек из браузера
     apiKeyEl.value = localStorage.getItem("el_api_key") || "";
     voiceIdEl.value = localStorage.getItem("el_voice_id") || "";
     stabilityEl.value = localStorage.getItem("el_stability") || "0.50";
@@ -154,6 +163,67 @@
       statusEl.className = "status" + (type ? " " + type : "");
     }
 
+    // Аккуратная нарезка текста по абзацам, предложениям и пробелам
+    function splitTextIntoChunks(text, maxLen = CHUNK_LIMIT) {
+      const clean = text.replace(/\r\n/g, "\n").trim();
+      if (!clean) return [];
+      if (clean.length <= maxLen) return [clean];
+
+      const chunks = [];
+      let remaining = clean;
+
+      while (remaining.length > maxLen) {
+        let slice = remaining.slice(0, maxLen);
+        let splitIdx = -1;
+
+        // 1. Ищем перенос абзаца
+        const pIdx = slice.lastIndexOf("\n\n");
+        if (pIdx > maxLen * 0.4) {
+          splitIdx = pIdx + 2;
+        }
+        // 2. Ищем обычный перенос строки
+        if (splitIdx === -1) {
+          const nIdx = slice.lastIndexOf("\n");
+          if (nIdx > maxLen * 0.5) splitIdx = nIdx + 1;
+        }
+        // 3. Ищем конец предложения
+        if (splitIdx === -1) {
+          const matches = [...slice.matchAll(/[.!?…]+(?:\s|$)/g)];
+          if (matches.length) {
+            const last = matches[matches.length - 1];
+            if (last.index > maxLen * 0.4) splitIdx = last.index + last[0].length;
+          }
+        }
+        // 4. Ищем последний пробел
+        if (splitIdx === -1) {
+          const sIdx = slice.lastIndexOf(" ");
+          splitIdx = sIdx > 0 ? sIdx + 1 : maxLen;
+        }
+
+        const part = remaining.slice(0, splitIdx).trim();
+        if (part) chunks.push(part);
+        remaining = remaining.slice(splitIdx).trim();
+      }
+
+      if (remaining) chunks.push(remaining);
+      return chunks;
+    }
+
+    // Убираем ID3v2-заголовок у 2-го и последующих кусков для чистой склейки MP3
+    function stripId3v2(buffer) {
+      const bytes = new Uint8Array(buffer);
+      if (bytes.length > 10 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+        const size =
+          ((bytes[6] & 0x7f) << 21) |
+          ((bytes[7] & 0x7f) << 14) |
+          ((bytes[8] & 0x7f) << 7) |
+          (bytes[9] & 0x7f);
+        const offset = 10 + size;
+        if (offset < bytes.length) return buffer.slice(offset);
+      }
+      return buffer;
+    }
+
     document.querySelectorAll("#modelSwitch button").forEach(btn => {
       btn.addEventListener("click", () => {
         currentModel = btn.dataset.model;
@@ -174,9 +244,12 @@
     voiceIdEl.addEventListener("change", saveSettings);
 
     textEl.addEventListener("input", () => {
-      const len = textEl.value.trim().length;
-      charCountEl.textContent = `${len.toLocaleString("ru-RU")} / 10 000 символов`;
-      charCountEl.style.color = len > 10000 ? "#ff6b6b" : "#8c8c8c";
+      const text = textEl.value.trim();
+      const len = text.length;
+      const parts = splitTextIntoChunks(text).length;
+      charCountEl.textContent = parts > 1
+        ? `${len.toLocaleString("ru-RU")} символов (будет ${parts} ч.)`
+        : `${len.toLocaleString("ru-RU")} символов`;
     });
 
     async function fetchBalance() {
@@ -220,6 +293,21 @@
 
     downloadBtn.addEventListener("click", triggerDownload);
 
+    function finalizeAudio(buffers) {
+      const blob = new Blob(buffers, { type: "audio/mpeg" });
+      if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
+      lastBlobUrl = URL.createObjectURL(blob);
+
+      const now = new Date();
+      const pad = n => String(n).padStart(2, "0");
+      const ts = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+      lastFilename = `voice_${currentModel.replace("eleven_", "")}_${ts}.mp3`;
+
+      audioPlayer.src = lastBlobUrl;
+      audioPlayer.style.display = "block";
+      downloadBtn.disabled = false;
+    }
+
     genBtn.addEventListener("click", async () => {
       const apiKey = apiKeyEl.value.trim();
       const voiceId = voiceIdEl.value.trim();
@@ -233,60 +321,71 @@
         setStatus("Вставьте текст для озвучки.", "err");
         return;
       }
-      if (text.length > 10000) {
-        setStatus("Текст длиннее 10 000 символов — разбейте его на части.", "err");
-        return;
-      }
 
+      const chunks = splitTextIntoChunks(text);
       saveSettings();
       genBtn.disabled = true;
       genBtn.textContent = "Генерирую...";
-      setStatus(`Отправляю ${text.length} симв. в ${currentModel}...`);
+      progressWrap.style.display = "block";
+      progressBar.style.width = "0%";
+
+      const audioBuffers = [];
+      let totalCost = 0;
+      let hasCostHeader = false;
 
       try {
         const url = `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`;
-        const res = await fetch(url, {
-          method: "POST",
-          headers: {
-            "xi-api-key": apiKey,
-            "Content-Type": "application/json",
-            "Accept": "audio/mpeg"
-          },
-          body: JSON.stringify({
-            text,
-            model_id: currentModel,
-            voice_settings: {
-              stability: Number(stabilityEl.value),
-              similarity_boost: Number(similarityEl.value)
-            }
-          })
-        });
 
-        if (!res.ok) {
-          const errText = await res.text();
-          throw new Error(`Ошибка API (${res.status}): ${errText.slice(0, 250)}`);
+        for (let i = 0; i < chunks.length; i++) {
+          const partText = chunks[i];
+          setStatus(`Озвучиваю часть ${i + 1} из ${chunks.length} (${partText.length} симв.)...`);
+
+          const res = await fetch(url, {
+            method: "POST",
+            headers: {
+              "xi-api-key": apiKey,
+              "Content-Type": "application/json",
+              "Accept": "audio/mpeg"
+            },
+            body: JSON.stringify({
+              text: partText,
+              model_id: currentModel,
+              voice_settings: {
+                stability: Number(stabilityEl.value),
+                similarity_boost: Number(similarityEl.value)
+              }
+            })
+          });
+
+          if (!res.ok) {
+            const errText = await res.text();
+            throw new Error(`Ошибка на части ${i + 1}/${chunks.length} (код ${res.status}): ${errText.slice(0, 200)}`);
+          }
+
+          const costHeader = res.headers.get("character-cost");
+          if (costHeader) {
+            totalCost += Number(costHeader) || 0;
+            hasCostHeader = true;
+          }
+
+          const rawBuf = await res.arrayBuffer();
+          audioBuffers.push(i === 0 ? rawBuf : stripId3v2(rawBuf));
+          progressBar.style.width = `${Math.round(((i + 1) / chunks.length) * 100)}%`;
         }
 
-        const costHeader = res.headers.get("character-cost");
-        const blob = await res.blob();
-        if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
-        lastBlobUrl = URL.createObjectURL(blob);
-
-        const now = new Date();
-        const pad = n => String(n).padStart(2, "0");
-        const ts = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
-        lastFilename = `voice_${currentModel.replace("eleven_", "")}_${ts}.mp3`;
-
-        audioPlayer.src = lastBlobUrl;
-        audioPlayer.style.display = "block";
-        downloadBtn.disabled = false;
+        finalizeAudio(audioBuffers);
         triggerDownload();
-
         await fetchBalance();
-        const costInfo = costHeader ? ` | Списано: ${costHeader} кред.` : "";
-        setStatus(`Готово: ${lastFilename} | Отправлено: ${text.length} симв.${costInfo}`, "ok");
+
+        const costInfo = hasCostHeader ? ` | Списано: ${totalCost} кред.` : "";
+        setStatus(`Готово: ${lastFilename} | Частей: ${chunks.length} | Символов: ${text.length}${costInfo}`, "ok");
       } catch (e) {
-        setStatus(e.message, "err");
+        if (audioBuffers.length > 0) {
+          finalizeAudio(audioBuffers);
+          setStatus(`${e.message}. Уже готовые части (${audioBuffers.length} шт.) можно скачать кнопкой «⬇ Скачать снова».`, "err");
+        } else {
+          setStatus(e.message, "err");
+        }
       } finally {
         genBtn.disabled = false;
         genBtn.textContent = "Озвучить и скачать MP3";
