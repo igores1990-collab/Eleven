@@ -47,6 +47,19 @@
     .status.ok { color: #8ce99a; }
     .status.err { color: #ff6b6b; }
     audio { width: 100%; margin-top: 4px; display: none; }
+    .report-log {
+      display: none;
+      background: #161616;
+      border: 1px solid #303030;
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.5;
+      color: #d8dee9;
+      white-space: pre-wrap;
+      overflow-x: auto;
+    }
   </style>
 </head>
 <body>
@@ -109,12 +122,13 @@
     </div>
 
     <audio id="audioPlayer" controls></audio>
-    <div class="status" id="status">Готово к работе. Длинные тексты делятся по ~2 500 символов с сохранением интонации и паузой 0.7 сек.</div>
+    <div class="status" id="status">Готово к работе. Длинные тексты делятся по ~2 500 символов с паузой 700 мс и отчётом по стыкам.</div>
+    <pre class="report-log" id="reportLog"></pre>
   </div>
 
   <script>
     const CHUNK_LIMIT = 2500;
-    const PAUSE_SECONDS = 0.7; // Пауза между склеиваемыми частями (0.6–0.8 сек)
+    const PAUSE_MS = 700; // Пауза тишины на стыках между частями (мс)
     const $ = id => document.getElementById(id);
 
     const apiKeyEl = $("apiKey");
@@ -133,6 +147,7 @@
     const progressBar = $("progressBar");
     const audioPlayer = $("audioPlayer");
     const statusEl = $("status");
+    const reportLogEl = $("reportLog");
 
     let currentModel = localStorage.getItem("el_model") || "eleven_v4_turbo";
     let lastBlobUrl = null;
@@ -165,12 +180,57 @@
       statusEl.className = "status" + (type ? " " + type : "");
     }
 
+    function formatMMSS(ms) {
+      const totalSec = Math.round(ms / 1000);
+      const mins = String(Math.floor(totalSec / 60)).padStart(2, "0");
+      const secs = String(totalSec % 60).padStart(2, "0");
+      return `${mins}:${secs}`;
+    }
+
+    function renderReport(reportData) {
+      if (!reportData || !reportData.parts.length) {
+        reportLogEl.style.display = "none";
+        reportLogEl.textContent = "";
+        return;
+      }
+
+      const lines = [
+        "--- ОТЧЁТ О ГЕНЕРАЦИИ ---",
+        `Всего частей: ${reportData.parts.length}`,
+        `Пауза на стыках: ${PAUSE_MS} мс`,
+        ""
+      ];
+
+      for (const p of reportData.parts) {
+        lines.push(`Часть ${p.index}: ${formatMMSS(p.startMs)} — ${formatMMSS(p.endMs)}`);
+      }
+
+      if (reportData.stitches.length > 0) {
+        lines.push("");
+        lines.push("Где проверять стыки:");
+        for (const s of reportData.stitches) {
+          lines.push(`Стык ${s.from} -> ${s.to}: ${formatMMSS(s.atMs)}`);
+        }
+      }
+
+      lines.push("");
+      lines.push(`Итоговая длительность: ${formatMMSS(reportData.totalMs)}`);
+      lines.push("-------------------------");
+
+      const reportText = lines.join("\n");
+      reportLogEl.textContent = reportText;
+      reportLogEl.style.display = "block";
+      console.log(reportText);
+    }
+
     function resetPlayer() {
       audioPlayer.pause();
       audioPlayer.removeAttribute("src");
       audioPlayer.load();
       audioPlayer.style.display = "none";
       downloadBtn.disabled = true;
+      reportLogEl.style.display = "none";
+      reportLogEl.textContent = "";
       if (lastBlobUrl) {
         URL.revokeObjectURL(lastBlobUrl);
         lastBlobUrl = null;
@@ -249,31 +309,56 @@
       return out;
     }
 
-    // Декодирование, выравнивание RMS, вставка паузы и сборка чистого MP3
+    // Декодирование, точный расчёт таймкодов, выравнивание RMS, вставка паузы и сборка чистого MP3
     async function stitchAudioCleanly(rawBuffers) {
-      // Если всего 1 кусок — отдаём оригинал без перекодирования
-      if (rawBuffers.length === 1) {
-        return new Blob([rawBuffers[0]], { type: "audio/mpeg" });
-      }
-
-      if (typeof lamejs === "undefined") {
-        // Резервный вариант, если CDN с lamejs недоступен
-        return new Blob(rawBuffers, { type: "audio/mpeg" });
-      }
-
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       const ctx = new AudioCtx();
+
       try {
         const decoded = [];
         for (const buf of rawBuffers) {
           decoded.push(await ctx.decodeAudioData(buf.slice(0)));
         }
 
+        // Расчёт точных таймкодов по реальной длительности чанков (в мс) + паузы
+        const parts = [];
+        const stitches = [];
+        let cursorMs = 0;
+
+        for (let idx = 0; idx < decoded.length; idx++) {
+          const chunkMs = (decoded[idx].length / decoded[idx].sampleRate) * 1000;
+          const startMs = cursorMs;
+          const endMs = startMs + chunkMs;
+
+          parts.push({ index: idx + 1, startMs, endMs });
+          cursorMs = endMs;
+
+          if (idx < decoded.length - 1) {
+            stitches.push({ from: idx + 1, to: idx + 2, atMs: endMs });
+            cursorMs += PAUSE_MS;
+          }
+        }
+
+        const reportData = { parts, stitches, totalMs: cursorMs };
+
+        // Если всего 1 кусок — отдаём оригинал без перекодирования, но с готовым отчётом
+        if (rawBuffers.length === 1) {
+          return {
+            blob: new Blob([rawBuffers[0]], { type: "audio/mpeg" }),
+            reportData
+          };
+        }
+
+        if (typeof lamejs === "undefined") {
+          return {
+            blob: new Blob(rawBuffers, { type: "audio/mpeg" }),
+            reportData
+          };
+        }
+
         const sampleRate = decoded[0].sampleRate;
         const channels = Math.min(2, decoded[0].numberOfChannels);
-        const pauseSamples = Math.round(sampleRate * PAUSE_SECONDS);
-
-        // Берём RMS первого куска как эталон громкости
+        const pauseSamples = Math.round(sampleRate * (PAUSE_MS / 1000));
         const targetRms = measureBuffer(decoded[0]).rms || 0.1;
 
         const mp3encoder = new lamejs.Mp3Encoder(channels, sampleRate, 128);
@@ -299,7 +384,6 @@
           const buf = decoded[idx];
           const { rms, peak } = measureBuffer(buf);
 
-          // Мягкое выравнивание громкости под 1-й кусок (не более ±30% и без клиппинга)
           let gain = 1.0;
           if (idx > 0 && rms > 0.001) {
             gain = Math.max(0.7, Math.min(1.35, targetRms / rms));
@@ -313,7 +397,6 @@
 
           encodeChannelData(left, right);
 
-          // Добавляем паузу между кусками (после последнего не нужна)
           if (idx < decoded.length - 1) {
             encodeChannelData(silenceBlock, channels === 2 ? silenceBlock : null);
           }
@@ -322,7 +405,10 @@
         const endBuf = mp3encoder.flush();
         if (endBuf.length > 0) mp3Data.push(endBuf);
 
-        return new Blob(mp3Data, { type: "audio/mpeg" });
+        return {
+          blob: new Blob(mp3Data, { type: "audio/mpeg" }),
+          reportData
+        };
       } finally {
         ctx.close();
       }
@@ -456,14 +542,11 @@
             }
           };
 
-          // Request Stitching: передаём ID прошлых запросов или контекст текста
+          // Request Stitching: передаём только прошлый контекст (без next_text)
           if (previousRequestIds.length > 0) {
             payload.previous_request_ids = previousRequestIds.slice(-3);
           } else if (i > 0) {
             payload.previous_text = chunks[i - 1].slice(-500);
-          }
-          if (i < chunks.length - 1) {
-            payload.next_text = chunks[i + 1].slice(0, 500);
           }
 
           const res = await fetch(url, {
@@ -495,12 +578,16 @@
         }
 
         if (audioBuffers.length > 1) {
-          setStatus("Склеиваю части, выравниваю громкость и добавляю паузы...");
+          setStatus("Склеиваю части, выравниваю громкость, добавляю паузы и считаю таймкоды...");
+        } else {
+          setStatus("Подготавливаю файл и считаю длительность...");
         }
-        const finalBlob = await stitchAudioCleanly(audioBuffers);
+
+        const { blob: finalBlob, reportData } = await stitchAudioCleanly(audioBuffers);
         progressBar.style.width = "100%";
 
         showFinalBlob(finalBlob);
+        renderReport(reportData);
         triggerDownload();
         await fetchBalance();
 
@@ -508,8 +595,9 @@
         setStatus(`Готово: ${lastFilename} | Частей: ${chunks.length} | Символов: ${text.length}${costInfo}`, "ok");
       } catch (e) {
         if (audioBuffers.length > 0) {
-          const partialBlob = await stitchAudioCleanly(audioBuffers);
+          const { blob: partialBlob, reportData } = await stitchAudioCleanly(audioBuffers);
           showFinalBlob(partialBlob);
+          renderReport(reportData);
           setStatus(`${e.message}. Уже готовые части (${audioBuffers.length} шт.) можно скачать кнопкой «⬇ Скачать снова».`, "err");
         } else {
           setStatus(e.message, "err");
