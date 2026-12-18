@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ElevenLabs v4 — Озвучка</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: #141414; color: #f0f0f0; min-height: 100vh; display: flex; justify-content: center; padding: 20px; }
+    .app { width: 100%; max-width: 780px; display: flex; flex-direction: column; gap: 14px; }
+    .card { background: #212121; border: 1px solid #303030; border-radius: 10px; padding: 14px 16px; }
+    .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    .field { flex: 1; min-width: 220px; display: flex; flex-direction: column; gap: 6px; }
+    label { font-size: 13px; color: #bdbdbd; }
+    input[type="text"], input[type="password"], textarea {
+      background: #161616; color: #fff; border: 1px solid #3a3a3a; border-radius: 7px;
+      padding: 9px 11px; font-size: 14px; outline: none; width: 100%;
+    }
+    input:focus, textarea:focus { border-color: #2b7de9; }
+    textarea { min-height: 220px; resize: vertical; line-height: 1.5; }
+    .balance-bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .balance-text { font-size: 14px; font-weight: 600; }
+    .btn {
+      background: #1f6aa5; color: #fff; border: none; border-radius: 7px;
+      padding: 9px 16px; font-size: 14px; font-weight: 600; cursor: pointer; transition: 0.15s;
+    }
+    .btn:hover:not(:disabled) { background: #267ec4; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-secondary { background: #363636; }
+    .btn-secondary:hover:not(:disabled) { background: #484848; }
+    .btn-main { flex: 1; padding: 13px; font-size: 15px; }
+    .segmented { display: inline-flex; background: #161616; border-radius: 7px; padding: 3px; border: 1px solid #333; }
+    .segmented button {
+      background: transparent; color: #ccc; border: none; padding: 6px 14px;
+      border-radius: 5px; cursor: pointer; font-size: 13px; font-weight: 600;
+    }
+    .segmented button.active { background: #1f6aa5; color: #fff; }
+    .hint { font-size: 12px; color: #8c8c8c; margin-left: auto; }
+    .sliders { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 12px; }
+    @media (max-width: 600px) { .sliders { grid-template-columns: 1fr; } }
+    input[type="range"] { width: 100%; accent-color: #1f6aa5; cursor: pointer; }
+    .text-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+    .status { font-size: 13px; line-height: 1.45; min-height: 20px; color: #a0d2ff; }
+    .status.ok { color: #8ce99a; }
+    .status.err { color: #ff6b6b; }
+    audio { width: 100%; margin-top: 8px; display: none; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="card">
+      <div class="row">
+        <div class="field">
+          <label for="apiKey">API Key</label>
+          <input type="password" id="apiKey" placeholder="Вставьте API-ключ (sk_...)" />
+        </div>
+        <div class="field">
+          <label for="voiceId">Voice ID</label>
+          <input type="text" id="voiceId" placeholder="Вставьте ID голоса" />
+        </div>
+      </div>
+    </div>
+
+    <div class="balance-bar">
+      <div class="balance-text" id="balanceText">Баланс: нажмите «Обновить»</div>
+      <button class="btn" id="refreshBtn">Обновить баланс</button>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <span style="font-size:13px;color:#bdbdbd;">Модель:</span>
+        <div class="segmented" id="modelSwitch">
+          <button type="button" data-model="eleven_v4">eleven_v4</button>
+          <button type="button" data-model="eleven_v4_turbo" class="active">eleven_v4_turbo</button>
+        </div>
+        <span class="hint">v4 = $0.08/1K &nbsp;|&nbsp; v4_turbo = $0.04/1K</span>
+      </div>
+
+      <div class="sliders">
+        <div>
+          <label for="stability">Stability (Creative ↔ Robust): <b id="stabVal">0.50</b></label>
+          <input type="range" id="stability" min="0" max="1" step="0.01" value="0.50" />
+        </div>
+        <div>
+          <label for="similarity">Similarity (Low ↔ High): <b id="simVal">0.75</b></label>
+          <input type="range" id="similarity" min="0" max="1" step="0.01" value="0.75" />
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="text-header">
+        <strong style="font-size:14px;">Текст для озвучки:</strong>
+        <span id="charCount" style="font-size:13px;color:#8c8c8c;">0 / 10 000 символов</span>
+      </div>
+      <textarea id="textInput" placeholder="Вставьте текст сюда..."></textarea>
+    </div>
+
+    <div class="row">
+      <button class="btn btn-main" id="genBtn">Озвучить и скачать MP3</button>
+      <button class="btn btn-secondary" id="downloadBtn" disabled>⬇ Скачать снова</button>
+    </div>
+
+    <audio id="audioPlayer" controls></audio>
+    <div class="status" id="status">Готово к работе. Вставьте API Key, Voice ID и текст.</div>
+  </div>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    const apiKeyEl = $("apiKey");
+    const voiceIdEl = $("voiceId");
+    const balanceEl = $("balanceText");
+    const stabilityEl = $("stability");
+    const similarityEl = $("similarity");
+    const stabValEl = $("stabVal");
+    const simValEl = $("simVal");
+    const textEl = $("textInput");
+    const charCountEl = $("charCount");
+    const genBtn = $("genBtn");
+    const downloadBtn = $("downloadBtn");
+    const refreshBtn = $("refreshBtn");
+    const audioPlayer = $("audioPlayer");
+    const statusEl = $("status");
+
+    let currentModel = localStorage.getItem("el_model") || "eleven_v4_turbo";
+    let lastBlobUrl = null;
+    let lastFilename = "voice.mp3";
+
+    // Загрузка сохранённых настроек из браузера
+    apiKeyEl.value = localStorage.getItem("el_api_key") || "";
+    voiceIdEl.value = localStorage.getItem("el_voice_id") || "";
+    stabilityEl.value = localStorage.getItem("el_stability") || "0.50";
+    similarityEl.value = localStorage.getItem("el_similarity") || "0.75";
+    stabValEl.textContent = Number(stabilityEl.value).toFixed(2);
+    simValEl.textContent = Number(similarityEl.value).toFixed(2);
+
+    function updateModelButtons() {
+      document.querySelectorAll("#modelSwitch button").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.model === currentModel);
+      });
+    }
+    updateModelButtons();
+
+    function saveSettings() {
+      localStorage.setItem("el_api_key", apiKeyEl.value.trim());
+      localStorage.setItem("el_voice_id", voiceIdEl.value.trim());
+      localStorage.setItem("el_model", currentModel);
+      localStorage.setItem("el_stability", stabilityEl.value);
+      localStorage.setItem("el_similarity", similarityEl.value);
+    }
+
+    function setStatus(msg, type = "") {
+      statusEl.textContent = msg;
+      statusEl.className = "status" + (type ? " " + type : "");
+    }
+
+    document.querySelectorAll("#modelSwitch button").forEach(btn => {
+      btn.addEventListener("click", () => {
+        currentModel = btn.dataset.model;
+        updateModelButtons();
+        saveSettings();
+      });
+    });
+
+    stabilityEl.addEventListener("input", () => {
+      stabValEl.textContent = Number(stabilityEl.value).toFixed(2);
+      saveSettings();
+    });
+    similarityEl.addEventListener("input", () => {
+      simValEl.textContent = Number(similarityEl.value).toFixed(2);
+      saveSettings();
+    });
+    apiKeyEl.addEventListener("change", saveSettings);
+    voiceIdEl.addEventListener("change", saveSettings);
+
+    textEl.addEventListener("input", () => {
+      const len = textEl.value.trim().length;
+      charCountEl.textContent = `${len.toLocaleString("ru-RU")} / 10 000 символов`;
+      charCountEl.style.color = len > 10000 ? "#ff6b6b" : "#8c8c8c";
+    });
+
+    async function fetchBalance() {
+      const apiKey = apiKeyEl.value.trim();
+      if (!apiKey) {
+        setStatus("Сначала вставьте API Key.", "err");
+        return null;
+      }
+      saveSettings();
+      try {
+        const res = await fetch("https://api.elevenlabs.io/v1/user/subscription", {
+          headers: { "xi-api-key": apiKey }
+        });
+        if (!res.ok) throw new Error(`Код ${res.status}`);
+        const data = await res.json();
+        const used = data.character_count || 0;
+        const limit = data.character_limit || 0;
+        const left = Math.max(0, limit - used);
+        balanceEl.textContent = `Использовано: ${used.toLocaleString("ru-RU")} / ${limit.toLocaleString("ru-RU")} (остаток: ${left.toLocaleString("ru-RU")})`;
+        return { used, limit };
+      } catch (e) {
+        setStatus(`Не удалось получить баланс: ${e.message}`, "err");
+        return null;
+      }
+    }
+
+    refreshBtn.addEventListener("click", async () => {
+      const b = await fetchBalance();
+      if (b) setStatus("Баланс обновлён.", "ok");
+    });
+
+    function triggerDownload() {
+      if (!lastBlobUrl) return;
+      const a = document.createElement("a");
+      a.href = lastBlobUrl;
+      a.download = lastFilename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+
+    downloadBtn.addEventListener("click", triggerDownload);
+
+    genBtn.addEventListener("click", async () => {
+      const apiKey = apiKeyEl.value.trim();
+      const voiceId = voiceIdEl.value.trim();
+      const text = textEl.value.trim();
+
+      if (!apiKey || !voiceId) {
+        setStatus("Заполните оба поля сверху: API Key и Voice ID.", "err");
+        return;
+      }
+      if (!text) {
+        setStatus("Вставьте текст для озвучки.", "err");
+        return;
+      }
+      if (text.length > 10000) {
+        setStatus("Текст длиннее 10 000 символов — разбейте его на части.", "err");
+        return;
+      }
+
+      saveSettings();
+      genBtn.disabled = true;
+      genBtn.textContent = "Генерирую...";
+      setStatus(`Отправляю ${text.length} симв. в ${currentModel}...`);
+
+      try {
+        const url = `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`;
+        const res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "xi-api-key": apiKey,
+            "Content-Type": "application/json",
+            "Accept": "audio/mpeg"
+          },
+          body: JSON.stringify({
+            text,
+            model_id: currentModel,
+            voice_settings: {
+              stability: Number(stabilityEl.value),
+              similarity_boost: Number(similarityEl.value)
+            }
+          })
+        });
+
+        if (!res.ok) {
+          const errText = await res.text();
+          throw new Error(`Ошибка API (${res.status}): ${errText.slice(0, 250)}`);
+        }
+
+        const costHeader = res.headers.get("character-cost");
+        const blob = await res.blob();
+        if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
+        lastBlobUrl = URL.createObjectURL(blob);
+
+        const now = new Date();
+        const pad = n => String(n).padStart(2, "0");
+        const ts = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+        lastFilename = `voice_${currentModel.replace("eleven_", "")}_${ts}.mp3`;
+
+        audioPlayer.src = lastBlobUrl;
+        audioPlayer.style.display = "block";
+        downloadBtn.disabled = false;
+        triggerDownload();
+
+        await fetchBalance();
+        const costInfo = costHeader ? ` | Списано: ${costHeader} кред.` : "";
+        setStatus(`Готово: ${lastFilename} | Отправлено: ${text.length} симв.${costInfo}`, "ok");
+      } catch (e) {
+        setStatus(e.message, "err");
+      } finally {
+        genBtn.disabled = false;
+        genBtn.textContent = "Озвучить и скачать MP3";
+      }
+    });
+
+    if (apiKeyEl.value) fetchBalance();
+  </script>
+</body>
+</html>
